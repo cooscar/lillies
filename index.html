@@ -1,0 +1,513 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<title>Lilies</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; -webkit-tap-highlight-color: transparent; }
+  canvas { position: fixed; left: 0; top: 0; display: block; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script id="vs" type="x-shader">
+attribute vec2 aPos;
+void main(){ gl_Position = vec4(aPos, 0.0, 1.0); }
+</script>
+
+
+<script id="fsScene" type="x-shader">
+precision highp float;
+uniform vec2 uGrid, uRes, uCell;
+uniform float uTime, uMorph, uBloom, uFade, uCamDist, uCamY, uFocal, uYawA, uAScale, uShimmer;
+uniform vec3 uPos[5];
+uniform mat3 uRot[5];
+uniform vec3 uUp[5];
+uniform vec3 uStemEnd[5];
+uniform vec3 uPed[5];       // pedicel bend point
+uniform vec4 uBud[5];       // xyz bud base, w = has bud
+uniform vec3 uBudDir[5];
+uniform float uScale[5], uRec[5];
+uniform vec3 uBase[5], uDeep[5], uEdge[5], uThroat[5], uSpot[5];
+uniform float uSpotAmt[5], uEdgeAmt[5];
+
+const vec3 A_C = vec3(0.0, 0.25, 0.3);
+
+mat2 rot(float a){ float c = cos(a), s = sin(a); return mat2(c, -s, s, c); }
+float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+vec2 hash2(vec2 p){ return fract(sin(vec2(dot(p, vec2(127.1, 311.7)), dot(p, vec2(269.5, 183.3)))) * 43758.5453); }
+float sdEllipsoid(vec3 p, vec3 r){ float k0 = length(p / r); float k1 = length(p / (r * r)); return k0 * (k0 - 1.0) / k1; }
+float sdCapsule(vec3 p, vec3 a, vec3 b, float r){ vec3 pa = p - a, ba = b - a; float h = clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0); return length(pa - ba * h) - r; }
+float sdSeg2(vec2 p, vec2 a, vec2 b){ vec2 pa = p - a, ba = b - a; float h = clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0); return length(pa - ba * h); }
+
+float sdA(vec3 p){
+  p -= A_C;
+  p.xz = rot(uYawA) * p.xz;
+  p /= uAScale;
+  p += A_C;
+  vec2 q = p.xy;
+  float d = min(sdSeg2(q, vec2(-1.05, -1.25), vec2(0.0, 1.65)), sdSeg2(q, vec2(1.05, -1.25), vec2(0.0, 1.65))) - 0.24;
+  d = min(d, sdSeg2(q, vec2(-0.56, -0.12), vec2(0.56, -0.12)) - 0.15);
+  d = max(d, abs(q.y - 0.25) - 1.5);
+  vec2 w = vec2(d, abs(p.z - A_C.z) - 0.22);
+  return (min(max(w.x, w.y), 0.0) + length(max(w, 0.0)) - 0.03) * uAScale;
+}
+
+// Lily in its local frame (flower axis = +y). Returns (dist, part, petal length coord, petal width coord)
+// parts: 0 tepal, 1 filament, 2 anther, 3 style, 4 stem, 5 stigma, 6 throat, 7 leaf, 8 bud
+vec4 lily(vec3 p, float bl, float rec){
+  // style (curved) + three-lobed stigma
+  vec4 res = vec4(min(sdCapsule(p, vec3(0.0, 0.05, 0.0), vec3(0.0, 0.5, 0.05), 0.024),
+                      sdCapsule(p, vec3(0.0, 0.5, 0.05), vec3(0.0, 0.86, 0.17), 0.02)), 3.0, 0.0, 0.0);
+  vec3 st = vec3(0.0, 0.885, 0.18);
+  float dsg = min(min(length(p - st - vec3(0.032, 0.0, 0.0)), length(p - st - vec3(-0.016, 0.0, 0.028))), length(p - st - vec3(-0.016, 0.0, -0.028))) - 0.033;
+  if (dsg < res.x) res = vec4(dsg, 5.0, 0.0, 0.0);
+  float dt = sdEllipsoid(p - vec3(0.0, 0.03, 0.0), vec3(0.13, 0.15, 0.13));
+  if (dt < res.x) res = vec4(dt, 6.0, 0.0, 0.0);
+
+  // six-fold symmetry: alternate outer (narrow) and inner (broad, ruffled) tepals
+  const float SECTOR = 1.0471976;
+  float a = atan(p.x, p.z);
+  float id = floor(a / SECTOR + 0.5);
+  float aa = a - id * SECTOR;
+  float r = length(p.xz);
+  vec3 q = vec3(r * sin(aa), p.y, r * cos(aa));
+  float inner = mod(id + 6.0, 2.0);
+
+  vec3 k = q;
+  k.yz = rot(mix(0.1, 0.6, bl) + inner * 0.07) * k.yz;
+  float L = 1.1 - inner * 0.05;
+  float yn = clamp(k.y / L, 0.0, 1.0);
+  k.xz = rot(yn * 0.22 * (inner * 2.0 - 1.0)) * k.xz;                 // gentle twist
+  k.z -= mix(0.04, rec, bl) * k.y * k.y;                                // recurve
+  float W = mix(0.36, 0.5, inner);
+  float xn = k.x / W;
+  k.z += abs(k.x) * 0.45;                                                // midrib groove
+  k.z += mix(0.016, 0.042, inner) * sin(k.y * 26.0 + id * 2.3) * smoothstep(0.45, 1.0, abs(xn)) * smoothstep(0.12, 0.5, yn); // ruffled margin
+  k.z -= 0.012 * (1.0 - smoothstep(0.0, 0.18, abs(xn))) * smoothstep(0.1, 0.5, yn);  // keel
+  float taper = 1.0 + 1.6 * smoothstep(0.5, 1.0, yn) + 1.5 * smoothstep(0.3, 0.0, yn);
+  float dp = sdEllipsoid(vec3(k.x * taper, k.y - L * 0.5, k.z), vec3(W, L * 0.5, 0.034)) * 0.62;
+  if (dp < res.x) res = vec4(dp, 0.0, yn, xn * taper);
+
+  // stamens sit between the tepals: arching filament + crosswise oblong anther
+  vec3 sq = q; sq.xz = rot(SECTOR * 0.5) * sq.xz;
+  float sb = mix(0.75, 1.0, bl);
+  vec3 m1 = vec3(0.0, 0.42, 0.15) * sb, tip = vec3(0.0, 0.7, 0.45) * sb;
+  float df = min(sdCapsule(sq, vec3(0.0, 0.06, 0.0), m1, 0.014), sdCapsule(sq, m1, tip, 0.013));
+  if (df < res.x) res = vec4(df, 1.0, 0.0, 0.0);
+  vec3 aq = sq - tip - vec3(0.0, 0.02, 0.0);
+  aq.xy = rot(0.25) * aq.xy;
+  float da = sdEllipsoid(aq, vec3(0.105, 0.028, 0.036));
+  if (da < res.x) res = vec4(da, 2.0, aq.x / 0.105, 0.0);
+  return res;
+}
+
+float sdLeaf(vec3 q, vec3 d, float len){
+  vec3 sd = normalize(cross(d, vec3(0.0, 0.0, 1.0)));
+  vec3 nd = cross(sd, d);
+  vec3 l = vec3(dot(q, sd), dot(q, d), dot(q, nd));
+  l.z += 0.45 * l.y * l.y / len;     // arching droop
+  l.z += abs(l.x) * 0.35;            // folded along the midvein
+  float yn = clamp(l.y / len, 0.0, 1.0);
+  float taper = 1.0 + 1.8 * smoothstep(0.45, 1.0, yn) + 1.2 * smoothstep(0.25, 0.0, yn);
+  return sdEllipsoid(vec3(l.x * taper, l.y - len * 0.5, l.z), vec3(0.075, len * 0.5, 0.012)) * 0.6;
+}
+
+float gFl; vec4 gHit;
+float map(vec3 p){
+  float best = 1e5; gFl = -1.0; gHit = vec4(0.0);
+  for (int i = 0; i < 5; i++) {
+    vec3 c = uPos[i];
+    float s = uScale[i];
+    vec3 lp = ((p - c) * uRot[i]) / s;
+    float bound = length(lp) - 1.45;
+    vec4 f = (bound > 0.2) ? vec4(bound * s, -1.0, 0.0, 0.0) : lily(lp, uBloom, uRec[i]) * vec4(s, 1.0, 1.0, 1.0);
+    // stem: curved pedicel + main stem
+    vec3 a0 = c - uUp[i] * 0.08 * s, a1 = uPed[i], a2 = uStemEnd[i];
+    float st = min(sdCapsule(p, a0, a1, 0.032 * s), sdCapsule(p, a1, a2, 0.04 * s));
+    if (st < f.x) f = vec4(st, 4.0, 0.0, 0.0);
+    // leaves
+    if (st < 1.1) {
+      for (int j = 0; j < 3; j++) {
+        float fj = float(j);
+        vec3 la = mix(a1, a2, 0.16 + 0.15 * fj);
+        float side = mod(fj + float(i), 2.0) * 2.0 - 1.0;
+        vec3 ld = normalize(vec3(side * 0.85, 0.8, 0.3 - 0.15 * fj));
+        float lf = sdLeaf(p - la, ld, (0.8 - 0.1 * fj) * s);
+        if (lf < f.x) f = vec4(lf, 7.0, 0.0, 0.0);
+      }
+    } else f.x = min(f.x, st - 0.9);
+    // bud
+    if (uBud[i].w > 0.5) {
+      vec3 bb = uBud[i].xyz, bd = uBudDir[i];
+      float bbound = length(p - bb) - 0.75 * s;
+      if (bbound < 0.2) {
+        float ped = sdCapsule(p, mix(a1, a2, 0.1), bb, 0.02 * s);
+        if (ped < f.x) f = vec4(ped, 4.0, 0.0, 0.0);
+        vec3 sd = normalize(cross(bd, vec3(0.0, 0.0, 1.0))); vec3 nd = cross(sd, bd);
+        vec3 l = vec3(dot(p - bb, sd), dot(p - bb, bd), dot(p - bb, nd)) / s;
+        float yn = clamp(l.y / 0.62, 0.0, 1.0);
+        float rr = 1.0 + 0.09 * cos(atan(l.x, l.z) * 3.0);        // three ridges
+        float tp = (1.0 + 2.0 * smoothstep(0.5, 1.0, yn)) * rr;
+        float db = sdEllipsoid(vec3(l.x * tp, l.y - 0.31, l.z * tp), vec3(0.1, 0.31, 0.1)) * 0.65 * s;
+        if (db < f.x) f = vec4(db, 8.0, yn, 0.0);
+      } else f.x = min(f.x, bbound);
+    }
+    if (i == 0) f.x = mix(f.x, sdA(p), uMorph);
+    if (f.x < best) { best = f.x; gFl = float(i); gHit = f; }
+  }
+  return best;
+}
+
+vec3 calcNormal(vec3 p){
+  const vec2 e = vec2(1.0, -1.0) * 0.002;
+  return normalize(e.xyy * map(p + e.xyy) + e.yyx * map(p + e.yyx) + e.yxy * map(p + e.yxy) + e.xxx * map(p + e.xxx));
+}
+
+vec3 lilyColor(int fi, vec4 h, vec3 wp){
+  vec3 base = vec3(1.0), deep = vec3(1.0), edge = vec3(1.0), throat = vec3(1.0), spot = vec3(0.0); float sa = 0.0, ea = 0.0;
+  for (int i = 0; i < 5; i++) if (i == fi) { base = uBase[i]; deep = uDeep[i]; edge = uEdge[i]; throat = uThroat[i]; spot = uSpot[i]; sa = uSpotAmt[i]; ea = uEdgeAmt[i]; }
+  float part = h.y;
+  if (part < 0.5) {
+    float yn = h.z, xs = h.w, xn = abs(xs);
+    vec3 col = mix(throat, deep, smoothstep(0.03, 0.2, yn));
+    col = mix(col, base, smoothstep(0.18, 0.6, yn));
+    col = mix(col, edge, clamp(smoothstep(0.3, 1.0, xn) * ea + smoothstep(0.75, 1.0, yn) * 0.2 * ea, 0.0, 1.0));
+    col = mix(col, throat, (1.0 - smoothstep(0.0, 0.12, xn)) * (1.0 - smoothstep(0.12, 0.5, yn)) * 0.85); // green nectary groove
+    col *= 0.95 + 0.05 * sin(xs * 34.0 + yn * 5.0);                                                       // veins
+    // raised spots / papillae, denser toward the throat
+    vec2 g = vec2(xs * 6.0, yn * 26.0);
+    vec2 gi = floor(g), gf = fract(g) - 0.5;
+    vec2 o = (hash2(gi + float(fi) * 3.1) - 0.5) * 0.5;
+    float rad = 0.14 + 0.2 * hash(gi + 9.7);
+    float sp = step(length((gf - o) * vec2(1.0, 0.65)), rad) * step(1.0 - sa * (1.25 - yn), hash(gi + float(fi) * 7.3));
+    sp *= smoothstep(0.08, 0.16, yn) * smoothstep(0.7, 0.45, yn) * step(xn, 0.8);
+    col = mix(col, spot, sp);
+    return col * mix(1.0, 0.8, smoothstep(0.88, 1.0, yn));
+  }
+  if (part < 1.5) return vec3(0.82, 0.88, 0.66);
+  if (part < 2.5) return mix(vec3(0.5, 0.17, 0.05), vec3(0.78, 0.36, 0.1), step(0.6, hash(floor(wp.xy * 90.0))));
+  if (part < 3.5) return vec3(0.62, 0.78, 0.42);
+  if (part < 4.5) return vec3(0.2, 0.46, 0.15);
+  if (part < 5.5) return vec3(0.48, 0.58, 0.26);
+  if (part < 6.5) return mix(throat, vec3(0.55, 0.78, 0.28), 0.5);
+  if (part < 7.5) return vec3(0.16, 0.44, 0.13) * (0.85 + 0.15 * sin(wp.y * 9.0));
+  return mix(vec3(0.3, 0.55, 0.2), base * 0.85, smoothstep(0.35, 1.0, h.z));
+}
+
+vec3 aColor(vec3 p){
+  float v = p.x * 0.22 + p.y * 0.18 + uTime * 0.06;
+  vec3 c1 = vec3(0.93, 0.23, 0.52), c2 = vec3(1.0, 0.45, 0.08), c3 = vec3(1.0, 0.8, 0.15), c4 = vec3(0.68, 0.28, 0.9);
+  float f = fract(v) * 4.0;
+  return f < 1.0 ? mix(c1, c2, f) : f < 2.0 ? mix(c2, c3, f - 1.0) : f < 3.0 ? mix(c3, c4, f - 2.0) : mix(c4, c1, f - 3.0);
+}
+
+void main(){
+  if (uFade <= 0.0) { gl_FragColor = vec4(0.0); return; }
+  vec2 cell = gl_FragCoord.xy - 0.5;
+  vec2 rowTop = vec2(cell.x, uGrid.y - 1.0 - cell.y);
+  vec2 px = vec2((rowTop.x + 0.5) * uCell.x, uRes.y - (rowTop.y + 0.5) * uCell.y);
+  vec2 uv = (px - 0.5 * uRes) / (0.5 * uRes.y);
+
+  vec3 ro = vec3(0.0, uCamY, uCamDist);
+  vec3 rd = normalize(vec3(uv, -uFocal));
+  float t = max(0.0, uCamDist - 6.0);
+  float hit = -1.0;
+  for (int i = 0; i < 128; i++) {
+    float d = map(ro + rd * t);
+    if (d < 0.0012 * t) { hit = t; break; }
+    t += d * 0.8;
+    if (t > uCamDist + 8.0) break;
+  }
+  if (hit < 0.0) { gl_FragColor = vec4(0.0); return; }
+
+  vec3 pos = ro + rd * hit;
+  map(pos);
+  int fi = int(gFl + 0.5);
+  vec4 h = gHit;
+  vec3 n = calcNormal(pos);
+  vec3 col = lilyColor(fi, h, pos);
+  if (fi == 0) col = mix(col, aColor(pos), smoothstep(0.25, 0.85, uMorph));
+
+  vec3 l = normalize(vec3(-0.5, 0.75, 0.6));
+  float dif = max(dot(n, l), 0.0);
+  float back = max(dot(-n, l), 0.0);                       // light through thin petals
+  float fre = pow(1.0 - max(dot(n, -rd), 0.0), 3.0);
+  float amb = 0.55 + 0.45 * n.y;
+  float occ = clamp(map(pos + n * 0.06) / 0.06, 0.0, 1.0) * 0.35 + clamp(map(pos + n * 0.2) / 0.2, 0.0, 1.0) * 0.45 + 0.2;
+  vec3 hv = normalize(l - rd);
+  float spe = pow(max(dot(n, hv), 0.0), 36.0) * (h.y < 0.5 ? 0.45 : 0.2);
+  float bounce = max(0.0, -n.y) * 0.12;
+  vec3 c = col * (0.2 * amb + 0.95 * dif + 0.45 * back + bounce) * occ + col * fre * 0.3 + vec3(spe);
+  float lum = pow(dot(c, vec3(0.3, 0.55, 0.15)), 0.72) * 1.12;
+  if (fi == 0) lum += uShimmer * 0.22 * sin(pos.x * 2.2 + pos.y * 1.4 - uTime * 3.2);
+  lum += (hash(cell + floor(uTime * 14.0)) - 0.5) * 0.04;      // ASCII grain
+  lum = clamp(lum, 0.05, 1.0) * uFade;
+  vec3 hue = c / max(max(c.r, c.g), max(c.b, 0.02));
+  vec3 outc = mix(hue * (0.45 + 0.65 * min(lum * 1.4, 1.0)), c * 1.3, 0.4);
+  gl_FragColor = vec4(clamp(outc * uFade, 0.0, 1.0), lum);
+}
+</script>
+
+<!-- Pass 2: draw each cell as a coloured glyph from the atlas -->
+<script id="fsAscii" type="x-shader">
+precision highp float;
+uniform sampler2D uScene, uAtlas;
+uniform vec2 uRes, uCell, uGrid;
+uniform float uGlyphs, uRaw;
+void main(){
+  vec2 fc = vec2(gl_FragCoord.x, uRes.y - gl_FragCoord.y);
+  vec2 cell = floor(fc / uCell);
+  vec2 inC = (fc - cell * uCell) / uCell;
+  vec4 s = texture2D(uScene, (vec2(cell.x, uGrid.y - 1.0 - cell.y) + 0.5) / uGrid);
+  if (s.a <= 0.0) { gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0); return; }
+  if (uRaw > 0.5) { gl_FragColor = vec4(s.rgb * s.a * 1.5, 1.0); return; }
+  float g = floor(clamp(s.a, 0.0, 0.999) * uGlyphs);
+  g = max(g, 1.0);
+  float a = texture2D(uAtlas, vec2((g + inC.x) / uGlyphs, inC.y)).a;
+  gl_FragColor = vec4(s.rgb * a, 1.0);
+}
+</script>
+
+<script>
+(() => {
+"use strict";
+// ---------- Prototype 2: raymarched 3D lilies (WebGL) rendered as coloured ASCII ----------
+const cv = document.getElementById('c');
+const qs = new URLSearchParams(location.search);
+const FIXED_T = qs.has('t') ? parseFloat(qs.get('t')) : null;   // ?t=5 freezes time (preview)
+// glyphs ordered from lightest to densest coverage
+const RAMP = " .`'-:_,^=;><+!rc*/z?sLTv)J7(|Fi{C}fI31tlu[neoZ5Yxjya]2ESwqkP6h9d4VpOGbUAKXHm8RD#$Bg0MNWQ%&@";
+const FONT = '"Courier New", Menlo, Consolas, monospace';
+
+// Timeline (seconds)
+const T_MORPH = 3.6, T_MORPH_LEN = 3.4, T_HOLD_END = 10.0, T_FADE_LEN = 1.5;
+
+const gl = cv.getContext('webgl', { antialias: false, alpha: false, premultipliedAlpha: false, preserveDrawingBuffer: true });
+if (!gl) return;
+
+function compile(type, src) {
+  const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+  return s;
+}
+function program(fsId) {
+  const p = gl.createProgram();
+  gl.attachShader(p, compile(gl.VERTEX_SHADER, document.getElementById('vs').textContent));
+  gl.attachShader(p, compile(gl.FRAGMENT_SHADER, document.getElementById(fsId).textContent));
+  gl.bindAttribLocation(p, 0, 'aPos');
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  const u = {}; const n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+  for (let i = 0; i < n; i++) { const info = gl.getActiveUniform(p, i); u[info.name.replace(/\[0\]$/, '')] = gl.getUniformLocation(p, info.name); }
+  return { p, u };
+}
+const scene = program('fsScene'), ascii = program('fsAscii');
+const buf = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+gl.enableVertexAttribArray(0);
+gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+
+function makeTex(filter) {
+  const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  return t;
+}
+const sceneTex = makeTex(gl.NEAREST), atlasTex = makeTex(gl.LINEAR);
+const fbo = gl.createFramebuffer();
+
+// ---------- Lily varieties ----------
+const c255 = a => a.map(v => v / 255);
+const VARIETIES = [
+  // Stargazer: crimson heart, pink body, white margins, raised dark spots
+  { base:[232,62,138], deep:[196,22,92],  edge:[255,236,244], throat:[188,214,120], spot:[120,0,42],  spots:0.55, edgeAmt:0.85, rec:0.62 },
+  // Tiger lily: strongly recurved, orange, black spots
+  { base:[255,100,16], deep:[244,82,10],  edge:[255,140,40],  throat:[240,170,45],  spot:[40,8,4],    spots:0.6,  edgeAmt:0.3,  rec:0.85 },
+  // Casablanca: pure white, green throat
+  { base:[246,246,238],deep:[250,250,240],edge:[255,255,255], throat:[180,214,110], spot:[0,0,0],     spots:0.0,  edgeAmt:0.4,  rec:0.55 },
+  // Golden Asiatic: yellow with orange flush
+  { base:[255,200,30], deep:[250,135,18], edge:[255,232,110], throat:[230,180,40],  spot:[150,50,10], spots:0.3,  edgeAmt:0.4,  rec:0.5  },
+  // Purple Oriental: violet, deep centre, pale edges
+  { base:[170,60,215], deep:[110,18,140], edge:[238,208,255], throat:[200,220,130], spot:[70,4,80],   spots:0.4,  edgeAmt:0.7,  rec:0.6  },
+];
+const FLOWERS = [
+  { pos:[0, 0.05, 0.35],      axis:[0, 0.45, 1],         size:1.0,  spin:0.2, out:[0, 0, 0],       bud:null },
+  { pos:[-1.6, -0.35, -0.15], axis:[-0.55, 0.55, 0.85],  size:0.86, spin:1.1, out:[-1, -0.25, 0],  bud:[-1, 0.2] },
+  { pos:[1.6, -0.25, -0.1],   axis:[0.6, 0.5, 0.85],     size:0.88, spin:0.5, out:[1, -0.2, 0],    bud:null },
+  { pos:[-0.82, 1.2, -0.55],  axis:[-0.3, 0.85, 0.6],    size:0.78, spin:2.0, out:[-0.6, 0.8, 0],  bud:[1, 0.4] },
+  { pos:[0.86, 1.24, -0.5],   axis:[0.35, 0.8, 0.6],     size:0.8,  spin:0.9, out:[0.6, 0.8, 0],   bud:[1, 0.1] },
+];
+const norm = v => { const l = Math.hypot(...v) || 1; return v.map(x => x / l); };
+const cross = (a, b) => [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
+const lerp3 = (a, b, t) => a.map((v, j) => v + (b[j] - v) * t);
+const sstep = (a, b, x) => { x = Math.min(1, Math.max(0, (x-a)/(b-a))); return x*x*(3-2*x); };
+const ease = x => x < 0.5 ? 4*x*x*x : 1 - Math.pow(-2*x + 2, 3) / 2;
+const flat = arr => new Float32Array([].concat(...arr));
+
+gl.useProgram(scene.p);
+gl.uniform3fv(scene.u.uBase, flat(VARIETIES.map(v => c255(v.base))));
+gl.uniform3fv(scene.u.uDeep, flat(VARIETIES.map(v => c255(v.deep))));
+gl.uniform3fv(scene.u.uEdge, flat(VARIETIES.map(v => c255(v.edge))));
+gl.uniform3fv(scene.u.uThroat, flat(VARIETIES.map(v => c255(v.throat))));
+gl.uniform3fv(scene.u.uSpot, flat(VARIETIES.map(v => c255(v.spot))));
+gl.uniform1fv(scene.u.uSpotAmt, new Float32Array(VARIETIES.map(v => v.spots)));
+gl.uniform1fv(scene.u.uEdgeAmt, new Float32Array(VARIETIES.map(v => v.edgeAmt)));
+gl.uniform1fv(scene.u.uRec, new Float32Array(VARIETIES.map(v => v.rec)));
+
+
+const FOCAL = 1.8;
+let W, H, dpr, cellW, cellH, cols, rows, camDist, camY, aScale, quality = 1;
+function buildAtlas() {
+  const c = document.createElement('canvas');
+  c.width = cellW * RAMP.length; c.height = cellH;
+  const x = c.getContext('2d');
+  x.fillStyle = '#fff';
+  x.font = `bold ${Math.round(cellH * 0.98)}px ${FONT}`;
+  x.textAlign = 'center'; x.textBaseline = 'middle';
+  for (let i = 0; i < RAMP.length; i++) x.fillText(RAMP[i], i * cellW + cellW / 2, cellH / 2 + 0.5);
+  gl.bindTexture(gl.TEXTURE_2D, atlasTex);
+  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, c);
+}
+function resize() {
+  dpr = Math.min(window.devicePixelRatio || 1, 2);
+  W = window.innerWidth; H = window.innerHeight;
+  cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr);
+  cv.style.width = W + 'px'; cv.style.height = H + 'px';
+  const fs = Math.max(5, Math.min(8, Math.min(W, H * 1.6) / 210)) * quality;
+  cellH = Math.max(5, Math.round(fs * dpr)); cellW = Math.max(3, Math.round(fs * 0.6 * dpr));
+  if (qs.has('cell')) { cellH = cellW = +qs.get('cell'); }
+  cols = Math.ceil(cv.width / cellW); rows = Math.ceil(cv.height / cellH);
+  gl.bindTexture(gl.TEXTURE_2D, sceneTex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, cols, rows, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, sceneTex, 0);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  buildAtlas();
+
+  const aspect = W / H;
+  camDist = Math.max(5.0, FOCAL * 2.75 / aspect);
+  const k = FOCAL / (camDist - 0.3);
+  aScale = Math.min(2.0, (aspect * 0.86) / (1.35 * k), 1.12 / (3.0 * k));
+  camY = 0.25 - 0.1 / k;        // A centred just above the middle of the screen
+}
+window.addEventListener('resize', resize);
+resize();
+
+
+let start = performance.now(), frames = 0, slowFrames = 0, last = start, running = true;
+function frame(now) {
+  const t = FIXED_T !== null ? FIXED_T : (now - start) / 1000;
+  // adaptive quality: if the device struggles, use larger characters
+  const dt = now - last; last = now;
+  if (FIXED_T === null && ++frames > 15 && frames < 200) {
+    if (dt > 48) slowFrames++;
+    if (slowFrames > 12 && quality < 1.6) { quality *= 1.25; slowFrames = 0; resize(); }
+  }
+  const m = ease(Math.min(1, Math.max(0, (t - T_MORPH) / T_MORPH_LEN)));
+  const out = Math.pow(Math.min(1, Math.max(0, (t - T_MORPH + 0.2) / 3.0)), 2.2);
+  const bloom = ease(Math.min(1, t / 3.0));
+  const formed = sstep(T_MORPH + T_MORPH_LEN - 0.4, T_MORPH + T_MORPH_LEN + 1.0, t);
+  const fade = sstep(0, 1.3, t) * (1 - sstep(T_HOLD_END, T_HOLD_END + T_FADE_LEN, t));
+  const sway = 0.22 * Math.sin(t * 0.55) - 0.08;
+  const cs = Math.cos(sway), sn = Math.sin(sway);
+
+  const pos = [], rots = [], ups = [], scales = [], stems = [], peds = [], buds = [], budDirs = [];
+  FLOWERS.forEach((F, i) => {
+    let p = [F.pos[0] * cs + F.pos[2] * sn, F.pos[1] + 0.04 * Math.sin(t * 1.3 + i), -F.pos[0] * sn + F.pos[2] * cs];
+    let s = F.size;
+    let ax = [F.axis[0] * cs + F.axis[2] * sn, F.axis[1], -F.axis[0] * sn + F.axis[2] * cs];
+    let spin = F.spin + t * 0.1;
+    let stemEnd = [p[0] * 0.35, p[1] - 7, p[2] - 0.6];
+    if (i === 0) {
+      p = lerp3(p, [0, 0.25, 0.3], m);
+      s = F.size * (1 + 0.7 * m);
+      spin += m * 2.5;
+      stemEnd = [p[0] * 0.35, p[1] - 7, p[2] - 0.6];
+    } else {
+      const d = 9 * out;
+      const off = [F.out[0] * d, F.out[1] * d - 1.5 * out * out, F.out[2] * d];
+      const np = p.map((v, j) => v + off[j]);
+      stemEnd = lerp3(stemEnd.map((v, j) => v + off[j]), np, sstep(0, 0.35, out) * 0.97); // stem retracts as it leaves
+      p = np;
+      spin += out * 6;
+      ax = [ax[0] + F.out[0] * out * 1.5, ax[1], ax[2] - out];
+    }
+    const up = norm(ax);
+    const e1 = norm(cross([0, 0, 1], up)), e2 = cross(up, e1);
+    const c = Math.cos(spin), si = Math.sin(spin);
+    const r1 = e1.map((v, j) => v * c + e2[j] * si), r2 = cross(up, r1);
+    const ped = [p[0] - up[0] * 0.65 * s, p[1] - up[1] * 0.65 * s - 0.25 * s, p[2] - up[2] * 0.65 * s];
+    pos.push(p); ups.push(up); scales.push(s); stems.push(stemEnd); peds.push(ped);
+    rots.push([...r1, ...up, ...r2]);
+    if (F.bud) {
+      const attach = lerp3(ped, stemEnd, 0.1);
+      const bd = norm([F.bud[0] * 0.55, 1, F.bud[1]]);
+      buds.push([attach[0] + bd[0] * 0.25 * s, attach[1] + bd[1] * 0.25 * s, attach[2] + bd[2] * 0.25 * s, 1]);
+      budDirs.push(bd);
+    } else { buds.push([0, 0, 0, 0]); budDirs.push([0, 1, 0]); }
+  });
+
+  // pass 1
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+  gl.viewport(0, 0, cols, rows);
+  gl.useProgram(scene.p);
+  const u = scene.u;
+  gl.uniform2f(u.uGrid, cols, rows);
+  gl.uniform2f(u.uRes, cv.width, cv.height);
+  gl.uniform2f(u.uCell, cellW, cellH);
+  gl.uniform1f(u.uTime, t);
+  gl.uniform1f(u.uMorph, m);
+  gl.uniform1f(u.uBloom, 0.25 + 0.75 * bloom);
+  gl.uniform1f(u.uFade, fade);
+  gl.uniform1f(u.uCamDist, camDist);
+  gl.uniform1f(u.uCamY, camY);
+  gl.uniform1f(u.uFocal, FOCAL);
+  gl.uniform1f(u.uYawA, Math.pow(1 - m, 2) * 3.0 + 0.14 * Math.sin(t * 0.85) * (0.4 + 0.6 * formed));
+  gl.uniform1f(u.uAScale, aScale);
+  gl.uniform1f(u.uShimmer, formed);
+  gl.uniform3fv(u.uPos, flat(pos));
+  gl.uniform3fv(u.uUp, flat(ups));
+  gl.uniform3fv(u.uStemEnd, flat(stems));
+  gl.uniform3fv(u.uPed, flat(peds));
+  gl.uniform4fv(u.uBud, flat(buds));
+  gl.uniform3fv(u.uBudDir, flat(budDirs));
+  gl.uniform1fv(u.uScale, new Float32Array(scales));
+  gl.uniformMatrix3fv(u.uRot, false, flat(rots));
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+  // pass 2
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.viewport(0, 0, cv.width, cv.height);
+  gl.useProgram(ascii.p);
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, sceneTex);
+  gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, atlasTex);
+  gl.uniform1i(ascii.u.uScene, 0); gl.uniform1i(ascii.u.uAtlas, 1);
+  gl.uniform2f(ascii.u.uRes, cv.width, cv.height);
+  gl.uniform2f(ascii.u.uCell, cellW, cellH);
+  gl.uniform2f(ascii.u.uGrid, cols, rows);
+  gl.uniform1f(ascii.u.uGlyphs, RAMP.length);
+  gl.uniform1f(ascii.u.uRaw, qs.has('cell') ? 1 : 0);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+  if (FIXED_T === null && t < T_HOLD_END + T_FADE_LEN + 0.3) requestAnimationFrame(frame);
+  else running = false;
+}
+requestAnimationFrame(frame);
+// Tap / click to replay
+window.addEventListener('pointerdown', () => {
+  start = performance.now();
+  if (!running && FIXED_T === null) { running = true; requestAnimationFrame(frame); }
+});
+})();
+</script>
+</body>
+</html>
